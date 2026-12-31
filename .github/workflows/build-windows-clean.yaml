@@ -1,0 +1,134 @@
+name: Build Windows Clean (v0.9.7)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TARGET_COMMIT: 'd488ab617865816df06690b39a98f5a14c9b7f46'
+  FLUTTER_VERSION: '3.50.3'
+  GO_VERSION: '1.27.3'
+  CA_BUNDLE: cacert-2026-09-25.pem
+  CA_BUNDLE_SHA256: a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505
+
+jobs:
+  build-windows-x64:
+    name: Windows x64 Clean Build (v0.9.7)
+    runs-on: windows-2022
+    steps:
+      - name: Enable git long paths & HTTPS submodules
+        shell: bash
+        run: |
+          git config --global core.longpaths true
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Lock audited v0.9.7 commit and init submodules
+        shell: bash
+        run: |
+          git checkout "$TARGET_COMMIT"
+          git submodule sync --recursive
+          git submodule update --init --recursive
+          git rev-parse HEAD
+          git submodule status
+
+      - name: Apply user-approved hardening patches
+        shell: python
+        run: |
+          from pathlib import Path
+
+          patches = [
+              (
+                  "lib/models/config.dart",
+                  "@Default(true) bool autoCheckUpdate,",
+                  "@Default(false) bool autoCheckUpdate,",
+                  1,
+              ),
+              (
+                  "lib/models/generated/config.freezed.dart",
+                  "this.autoCheckUpdate = true",
+                  "this.autoCheckUpdate = false",
+                  1,
+              ),
+              (
+                  "lib/models/generated/config.g.dart",
+                  "autoCheckUpdate: json['autoCheckUpdate'] as bool? ?? true,",
+                  "autoCheckUpdate: json['autoCheckUpdate'] as bool? ?? false,",
+                  1,
+              ),
+              (
+                  "services/helper/src/service/firewall.rs",
+                  '"profile=any"',
+                  '"profile=private"',
+                  2,
+              ),
+          ]
+
+          for rel, old, new, expected in patches:
+              p = Path(rel)
+              text = p.read_text(encoding="utf-8")
+              count = text.count(old)
+              assert count == expected, f"{rel}: expected {expected} match(es), found {count}"
+              p.write_text(text.replace(old, new), encoding="utf-8")
+              print(f"[PATCHED] {rel}: {count} occurrence(s) updated.")
+
+      - name: Verify Windows helper service unit tests
+        run: cargo test --manifest-path services/helper/Cargo.toml --features windows-service -- --include-ignored
+
+      - name: Install NASM
+        shell: bash
+        run: |
+          choco install nasm --no-progress -y > /dev/null
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: master
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: concord/crates/tsnet/go/go.sum
+
+      - name: Get Flutter dependencies
+        run: |
+          flutter --version
+          flutter pub get
+
+      - name: Fetch and verify CA certificates
+        shell: bash
+        run: |
+          bundle=concord/assets/ca-certificates.crt
+          curl -fsSL --retry 3 -o "$bundle" "https://curl.se/ca/$CA_BUNDLE"
+          echo "$CA_BUNDLE_SHA256  $bundle" | sha256sum -c -
+
+      - name: Build Windows x64 package
+        run: dart tool/package.dart windows --env stable -v
+
+      - name: Print artifact SHA256
+        shell: pwsh
+        run: |
+          Get-ChildItem ./dist -File | ForEach-Object {
+            $h = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash
+            Write-Output ("$($_.Name) | $($_.Length) bytes | SHA256=$h")
+          }
+
+      - name: Upload Windows x64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: flclash-v0.9.7-clean-windows-amd64
+          path: ./dist
+          overwrite: true
